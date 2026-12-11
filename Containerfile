@@ -14,6 +14,7 @@ ENV GIT_SHA=${GIT_SHA} \
 RUN useradd --uid 10001 --create-home --shell /sbin/nologin appuser
 WORKDIR /app
 COPY --from=builder /install /usr/local
+COPY pyproject.toml .
 COPY app/ ./app/
 COPY tests/ ./tests/
 
