@@ -1,0 +1,98 @@
+pipeline {
+    agent any
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timestamps()
+        timeout(time: 10, unit: 'MINUTES')
+        disableConcurrentBuilds()
+    }
+
+    parameters {
+        choice(
+            name: 'TARGET_ENV',
+            choices: ['staging', 'prod'],
+            description: 'Target GitOps environment overlay to update'
+        )
+        string(
+            name: 'IMAGE_TAG',
+            defaultValue: '',
+            trim: true,
+            description: '7-char Git SHA tag to promote (leave blank to copy current dev tag)'
+        )
+    }
+
+    environment {
+        IMAGE_NAME  = 'ghcr.io/amyloth-lab/terenga'
+        GITOPS_REPO = 'git@github.com:amyloth-lab/homelab-gitops.git'
+    }
+
+    stages {
+        stage('Resolve & Verify Image Tag') {
+            steps {
+                sshagent(credentials: ['gitops-repo-ssh-key']) {
+                    script {
+                        sh """
+                            rm -rf homelab-gitops
+                            git clone --depth 1 ${GITOPS_REPO} homelab-gitops
+                        """
+                        def tagToPromote = params.IMAGE_TAG
+                        if (!tagToPromote) {
+                            tagToPromote = sh(
+                                script: "grep 'newTag:' homelab-gitops/apps/terenga/overlays/dev/kustomization.yaml | awk -F'\"' '{print \$2}'",
+                                returnStdout: true
+                            ).trim()
+                        }
+                        if (!tagToPromote) {
+                            error("Could not resolve IMAGE_TAG from parameter or dev overlay.")
+                        }
+                        env.RESOLVED_TAG = tagToPromote
+                        echo "Promoting ${IMAGE_NAME}:${env.RESOLVED_TAG} -> ${params.TARGET_ENV}"
+                    }
+                }
+            }
+        }
+
+        stage('Verify Image Exists in GHCR') {
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: 'ghcr-credentials',
+                    usernameVariable: 'GHCR_USER',
+                    passwordVariable: 'GHCR_TOKEN'
+                )]) {
+                    sh """
+                        skopeo inspect --creds "\${GHCR_USER}:\${GHCR_TOKEN}" \
+                          docker://${IMAGE_NAME}:${env.RESOLVED_TAG} >/dev/null
+                        echo "Verified ${IMAGE_NAME}:${env.RESOLVED_TAG} exists in GHCR."
+                    """
+                }
+            }
+        }
+
+        stage('Update GitOps Overlay & Push') {
+            steps {
+                sshagent(credentials: ['gitops-repo-ssh-key']) {
+                    sh """
+                        cd homelab-gitops
+                        TARGET_FILE="apps/terenga/overlays/${params.TARGET_ENV}/kustomization.yaml"
+                        sed -i 's|newTag:.*|newTag: "${env.RESOLVED_TAG}"|' "\${TARGET_FILE}"
+                        git add "\${TARGET_FILE}"
+
+                        if git diff --cached --quiet; then
+                            echo "${params.TARGET_ENV} is already running ${env.RESOLVED_TAG}."
+                        else
+                            git commit -m "chore(terenga): promote ${env.RESOLVED_TAG} to ${params.TARGET_ENV} [skip ci]"
+                            git push origin main
+                        fi
+                    """
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            sh 'rm -rf homelab-gitops'
+        }
+    }
+}
